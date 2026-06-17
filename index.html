@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Brand Perceptual Map — Live</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4/dist/chart.umd.min.js"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #0f172a; color: #f1f5f9;
+      height: 100vh; display: flex; flex-direction: column; overflow: hidden;
+    }
+    header {
+      padding: 12px 20px; display: flex; justify-content: space-between; align-items: center;
+      border-bottom: 1px solid #1e293b; flex-shrink: 0;
+    }
+    .title { font-size: 1.15rem; font-weight: 700; }
+    .meta { display: flex; gap: 14px; align-items: center; font-size: .85rem; color: #94a3b8; }
+    .badge { background: #1e293b; border: 1px solid #334155; padding: 4px 12px; border-radius: 20px; }
+    .cv { color: #38bdf8; font-weight: 700; }
+    #rbtn {
+      background: #1e40af; color: #fff; border: none;
+      padding: 5px 14px; border-radius: 8px; cursor: pointer; font-family: inherit; font-size: .85rem;
+    }
+    #rbtn:hover { background: #1d4ed8; }
+    .wrap { flex: 1; min-height: 0; padding: 12px 20px 20px; position: relative; }
+    canvas { width: 100% !important; height: 100% !important; }
+    #overlay {
+      position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+      font-size: 1.1rem; color: #64748b; background: rgba(15,23,42,.9); z-index: 10;
+    }
+    #overlay.hidden { display: none; }
+  </style>
+</head>
+<body>
+<header>
+  <span class="title">Brand Perceptual Map — Adient vs Competitors</span>
+  <div class="meta">
+    <span class="badge">Responses: <span class="cv" id="cnt">—</span></span>
+    <span class="badge" id="timer">Refreshing in 30s</span>
+    <button id="rbtn">↻ Refresh now</button>
+  </div>
+</header>
+<div class="wrap">
+  <canvas id="chart"></canvas>
+  <div id="overlay">Loading data…</div>
+</div>
+
+<script>
+// ─── CONFIG: fill these in after setting up your Google Sheet ────────────────
+
+// 1. Publish your Google Sheet as CSV (File > Share > Publish to web)
+//    Choose the "Map Data" sheet, format CSV, copy the URL and paste below.
+var SHEET_CSV_URL = 'YOUR_SHEET_CSV_URL_HERE';
+
+// 2. Paste your Google Form URL here (for display on the survey page).
+var FORM_URL = 'YOUR_GOOGLE_FORM_URL_HERE';
+
+// ────────────────────────────────────────────────────────────────────────────
+
+var COLORS = ['#38bdf8','#f97316','#a78bfa','#34d399','#fb7185','#fbbf24'];
+var chart = null;
+var countdown = 30;
+var timerRef = null;
+
+// Custom plugin: quadrant shading + dashed midpoint lines
+var quadrantPlugin = {
+  id: 'quadrants',
+  beforeDraw: function(c) {
+    var ctx = c.ctx, ca = c.chartArea;
+    var mx = c.scales.x.getPixelForValue(3);
+    var my = c.scales.y.getPixelForValue(3);
+    var a = 0.07;
+    ctx.save();
+    ctx.fillStyle = 'rgba(56,189,248,'  + a + ')'; ctx.fillRect(mx,      ca.top,  ca.right - mx,     my - ca.top);
+    ctx.fillStyle = 'rgba(167,139,250,' + a + ')'; ctx.fillRect(ca.left, ca.top,  mx - ca.left,      my - ca.top);
+    ctx.fillStyle = 'rgba(100,116,139,' + a + ')'; ctx.fillRect(ca.left, my,      mx - ca.left,      ca.bottom - my);
+    ctx.fillStyle = 'rgba(52,211,153,'  + a + ')'; ctx.fillRect(mx,      my,      ca.right - mx,     ca.bottom - my);
+    ctx.strokeStyle = 'rgba(255,255,255,.15)'; ctx.lineWidth = 1; ctx.setLineDash([5,5]);
+    ctx.beginPath(); ctx.moveTo(mx, ca.top);   ctx.lineTo(mx, ca.bottom); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(ca.left, my);  ctx.lineTo(ca.right, my);  ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.font = '600 11px -apple-system, sans-serif'; ctx.fillStyle = 'rgba(255,255,255,.3)';
+    ctx.textAlign = 'left';
+    ctx.fillText('Innovation Leaders',   mx + 8,      ca.top + 16);
+    ctx.fillText('Premium / Innovative', ca.left + 8, ca.top + 16);
+    ctx.fillText('Niche',                ca.left + 8, my + 16);
+    ctx.fillText('Cost Leaders',         mx + 8,      my + 16);
+    ctx.restore();
+  }
+};
+
+// Custom plugin: brand name labels above each point
+var labelPlugin = {
+  id: 'labels',
+  afterDatasetsDraw: function(c) {
+    var ctx = c.ctx;
+    c.data.datasets.forEach(function(ds, i) {
+      var meta = c.getDatasetMeta(i);
+      meta.data.forEach(function(pt) {
+        ctx.save();
+        ctx.fillStyle = ds.backgroundColor;
+        ctx.font = '700 12px -apple-system, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(ds.label, pt.x, pt.y - 15);
+        ctx.restore();
+      });
+    });
+  }
+};
+
+Chart.register(quadrantPlugin, labelPlugin);
+
+// Parse CSV text into brand data array
+function parseCSV(text) {
+  var lines = text.trim().split('\n').map(function(l) { return l.trim(); });
+  if (lines.length < 2) return [];
+  // Expected columns: Brand, Cost Competitiveness (X), Innovation (Y), Valid Responses
+  var brands = [];
+  for (var i = 1; i < lines.length; i++) {
+    var cols = lines[i].split(',');
+    if (cols.length < 4) continue;
+    var name  = cols[0].replace(/^"|"$/g, '').trim();
+    var x     = parseFloat(cols[1]);
+    var y     = parseFloat(cols[2]);
+    var count = parseInt(cols[3], 10);
+    if (name && !isNaN(x) && !isNaN(y) && count > 0) {
+      brands.push({ name: name, x: x, y: y, count: count });
+    }
+  }
+  return brands;
+}
+
+function renderChart(brands) {
+  var overlay = document.getElementById('overlay');
+  var totalResponses = brands.length ? Math.max.apply(null, brands.map(function(b){ return b.count; })) : 0;
+  document.getElementById('cnt').textContent = totalResponses;
+
+  if (!brands.length) {
+    if (chart) { chart.destroy(); chart = null; }
+    overlay.textContent = 'Waiting for student responses…';
+    overlay.classList.remove('hidden');
+    return;
+  }
+  overlay.classList.add('hidden');
+
+  var datasets = brands.map(function(b, i) {
+    return {
+      label: b.name,
+      data: [{ x: b.x, y: b.y }],
+      backgroundColor: COLORS[i % COLORS.length],
+      pointRadius: 13,
+      pointHoverRadius: 17
+    };
+  });
+
+  if (chart) {
+    chart.data.datasets = datasets;
+    chart.update('active');
+  } else {
+    chart = new Chart(document.getElementById('chart'), {
+      type: 'scatter',
+      data: { datasets: datasets },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        animation: { duration: 600, easing: 'easeOutQuart' },
+        scales: {
+          x: {
+            min: 1, max: 5,
+            title: { display: true, text: 'Cost Competitiveness  (1 = expensive / weak  →  5 = strong)', color: '#94a3b8', font: { size: 12 } },
+            grid: { color: 'rgba(255,255,255,.06)' },
+            ticks: { color: '#64748b', stepSize: 1 },
+            border: { color: '#334155' }
+          },
+          y: {
+            min: 1, max: 5,
+            title: { display: true, text: 'Innovation Perception  (1 = low  →  5 = high)', color: '#94a3b8', font: { size: 12 } },
+            grid: { color: 'rgba(255,255,255,.06)' },
+            ticks: { color: '#64748b', stepSize: 1 },
+            border: { color: '#334155' }
+          }
+        },
+        plugins: {
+          legend: { labels: { color: '#94a3b8', padding: 16, usePointStyle: true } },
+          tooltip: {
+            callbacks: {
+              label: function(ctx) {
+                return ' ' + ctx.dataset.label + ': Innovation ' + ctx.raw.y.toFixed(2) + '  |  Cost ' + ctx.raw.x.toFixed(2);
+              }
+            }
+          }
+        }
+      }
+    });
+  }
+}
+
+function doRefresh() {
+  resetTimer();
+  fetch(SHEET_CSV_URL + '&t=' + Date.now())
+    .then(function(r) { return r.text(); })
+    .then(function(text) { renderChart(parseCSV(text)); })
+    .catch(function(err) {
+      console.error('fetch failed', err);
+      document.getElementById('overlay').textContent = 'Could not load data. Check SHEET_CSV_URL config.';
+      document.getElementById('overlay').classList.remove('hidden');
+    });
+}
+
+function resetTimer() {
+  countdown = 30;
+  clearInterval(timerRef);
+  timerRef = setInterval(function() {
+    countdown--;
+    document.getElementById('timer').textContent = 'Refreshing in ' + countdown + 's';
+    if (countdown <= 0) doRefresh();
+  }, 1000);
+}
+
+document.getElementById('rbtn').addEventListener('click', doRefresh);
+doRefresh();
+</script>
+</body>
+</html>
